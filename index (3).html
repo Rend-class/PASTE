@@ -1,0 +1,219 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Private file share</title>
+<style>
+  :root { --bg:#f6f7f9; --fg:#1b1f24; --mut:#6a737d; --line:#d8dce1; --card:#fff; --acc:#1f6feb; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#15181c; --fg:#e6e9ed; --mut:#8b949e; --line:#2d333b; --card:#1d2127; --acc:#58a6ff; }
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:15px/1.5 system-ui,sans-serif; }
+  main { max-width:640px; margin:0 auto; padding:24px 16px 64px; }
+  h1 { font-size:20px; margin:0 0 16px; }
+  input { width:100%; background:var(--card); color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:10px; font:inherit; }
+  input:focus,button:focus-visible,#drop:focus-visible { outline:2px solid var(--acc); outline-offset:1px; }
+  button { background:var(--acc); color:#fff; border:0; border-radius:6px; padding:9px 16px; font:inherit; cursor:pointer; }
+  button.sec { background:transparent; color:var(--fg); border:1px solid var(--line); }
+  button:disabled { opacity:.5; cursor:default; }
+  .row { display:flex; gap:8px; margin:10px 0; flex-wrap:wrap; align-items:center; }
+  .pin { font:600 34px ui-monospace,Consolas,monospace; letter-spacing:.2em; }
+  .box { background:var(--card); border:1px solid var(--line); border-radius:6px; padding:14px; margin:12px 0; }
+  .mut { color:var(--mut); font-size:13px; }
+  .hide { display:none; }
+  details { margin-bottom:16px; }
+  summary { cursor:pointer; color:var(--mut); }
+  #drop { border:2px dashed var(--line); border-radius:8px; padding:36px 16px; text-align:center; cursor:pointer; color:var(--mut); }
+  #drop.over { border-color:var(--acc); color:var(--fg); }
+  #fileIn { display:none; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Private file share</h1>
+
+  <details id="cfg">
+    <summary>Settings (this browser only)</summary>
+    <div class="box">
+      <p class="mut">Data repo = a separate <b>private</b> repo. Token = fine-grained PAT with Contents read/write on that repo only.</p>
+      <input id="repo" placeholder="owner/data-repo" style="margin-bottom:8px">
+      <input id="token" type="password" placeholder="github_pat_...">
+      <div class="row"><button id="saveCfg">Save settings</button></div>
+    </div>
+  </details>
+
+  <!-- UPLOAD -->
+  <section id="newView">
+    <div id="drop" tabindex="0">Drop a file here or click to choose (max 10 MB)</div>
+    <input id="fileIn" type="file">
+    <div class="row"><button id="upload" disabled>Encrypt and upload</button><span id="status" class="mut"></span></div>
+    <div id="result" class="box hide">
+      <div class="mut">Access PIN (shown once, not stored)</div>
+      <div class="pin" id="pin"></div>
+      <div class="mut" style="margin-top:8px">Link</div>
+      <input id="link" readonly>
+      <div class="row"><button class="sec" id="copyLink">Copy link</button><button class="sec" id="copyPin">Copy PIN</button></div>
+    </div>
+  </section>
+
+  <!-- DOWNLOAD -->
+  <section id="viewView" class="hide">
+    <div class="row">
+      <input id="pinIn" inputmode="numeric" maxlength="6" placeholder="6-digit PIN" style="max-width:180px">
+      <button id="open">Decrypt</button>
+      <button class="sec" id="newBtn">Upload a file</button>
+    </div>
+    <div id="out" class="box hide">
+      <div id="fname"></div>
+      <div class="mut" id="fsize"></div>
+      <div class="row"><a id="dl"><button>Download</button></a></div>
+    </div>
+    <span id="vstatus" class="mut"></span>
+  </section>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const enc = new TextEncoder(), dec = new TextDecoder();
+const ITER = 600000, MAX = 10 * 1024 * 1024;
+let file = null;
+
+// ---- helpers ----
+const toB64 = blob => new Promise(res => {
+  const r = new FileReader();
+  r.onload = () => res(r.result.split(',')[1]);
+  r.readAsDataURL(blob);
+});
+const cfg = () => ({ repo: localStorage.getItem('repo'), token: localStorage.getItem('token') });
+const api = id => `https://api.github.com/repos/${cfg().repo}/contents/files/${id}.bin`;
+const hdr = () => ({ Authorization: 'Bearer ' + cfg().token, Accept: 'application/vnd.github+json' });
+const copy = t => navigator.clipboard.writeText(t);
+const size = n => n > 1048576 ? (n / 1048576).toFixed(1) + ' MB' : Math.ceil(n / 1024) + ' KB';
+
+async function deriveKey(pin, salt) {
+  const base = await crypto.subtle.importKey('raw', enc.encode(pin), 'PBKDF2', false, ['deriveKey']);
+  return crypto.subtle.deriveKey(
+    { name: 'PBKDF2', salt, iterations: ITER, hash: 'SHA-256' },
+    base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+}
+function randPin() {
+  const n = crypto.getRandomValues(new Uint32Array(1))[0] % 1000000;
+  return String(n).padStart(6, '0');
+}
+function randId() {
+  const a = 'abcdefghijkmnpqrstuvwxyz23456789';
+  return Array.from(crypto.getRandomValues(new Uint8Array(10)), x => a[x % a.length]).join('');
+}
+
+// ---- settings ----
+$('repo').value = cfg().repo || '';
+$('token').value = cfg().token || '';
+if (!cfg().repo || !cfg().token) $('cfg').open = true;
+$('saveCfg').onclick = () => {
+  localStorage.setItem('repo', $('repo').value.trim());
+  localStorage.setItem('token', $('token').value.trim());
+  $('cfg').open = false;
+};
+
+// ---- pick file ----
+function pick(f) {
+  if (!f) return;
+  if (f.size > MAX) { file = null; $('upload').disabled = true; return $('status').textContent = 'File is over 10 MB.'; }
+  file = f;
+  $('drop').textContent = f.name + ' (' + size(f.size) + ')';
+  $('upload').disabled = false;
+  $('status').textContent = '';
+}
+$('drop').onclick = () => $('fileIn').click();
+$('drop').onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') $('fileIn').click(); };
+$('fileIn').onchange = e => pick(e.target.files[0]);
+$('drop').ondragover = e => { e.preventDefault(); $('drop').classList.add('over'); };
+$('drop').ondragleave = () => $('drop').classList.remove('over');
+$('drop').ondrop = e => { e.preventDefault(); $('drop').classList.remove('over'); pick(e.dataTransfer.files[0]); };
+
+// ---- upload ----
+$('upload').onclick = async () => {
+  if (!cfg().repo || !cfg().token) { $('cfg').open = true; return $('status').textContent = 'Fill in settings first.'; }
+  $('upload').disabled = true;
+  $('status').textContent = 'Encrypting...';
+  try {
+    // plaintext = [4-byte meta length][meta json][file bytes]; name and type are encrypted too
+    const meta = enc.encode(JSON.stringify({ n: file.name, t: file.type, s: file.size }));
+    const data = new Uint8Array(await file.arrayBuffer());
+    const plain = new Uint8Array(4 + meta.length + data.length);
+    new DataView(plain.buffer).setUint32(0, meta.length);
+    plain.set(meta, 4);
+    plain.set(data, 4 + meta.length);
+
+    const pin = randPin(), id = randId();
+    const salt = crypto.getRandomValues(new Uint8Array(16));
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const key = await deriveKey(pin, salt);
+    const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, plain));
+
+    // stored file = [salt 16][iv 12][ciphertext]
+    const out = new Blob([salt, iv, ct]);
+    $('status').textContent = 'Uploading ' + size(out.size) + '...';
+    const r = await fetch(api(id), {
+      method: 'PUT', headers: hdr(),
+      body: JSON.stringify({ message: 'file ' + id, content: await toB64(out) })
+    });
+    if (!r.ok) throw new Error('GitHub returned ' + r.status);
+
+    $('status').textContent = 'Uploaded.';
+    $('pin').textContent = pin;
+    $('link').value = location.origin + location.pathname + '#' + id;
+    $('result').classList.remove('hide');
+  } catch (e) {
+    $('status').textContent = 'Failed: ' + e.message;
+  }
+  $('upload').disabled = false;
+};
+$('copyLink').onclick = () => copy($('link').value);
+$('copyPin').onclick = () => copy($('pin').textContent);
+
+// ---- download ----
+$('open').onclick = async () => {
+  const id = location.hash.slice(1), pin = $('pinIn').value.trim();
+  if (!/^\d{6}$/.test(pin)) return $('vstatus').textContent = 'Enter the 6-digit PIN.';
+  if (!cfg().repo || !cfg().token) { $('cfg').open = true; return $('vstatus').textContent = 'Fill in settings first.'; }
+  $('vstatus').textContent = 'Fetching...';
+  try {
+    const r = await fetch(api(id), { headers: { ...hdr(), Accept: 'application/vnd.github.raw+json' } });
+    if (!r.ok) throw new Error('Not found (' + r.status + ')');
+    const bytes = new Uint8Array(await r.arrayBuffer());
+    $('vstatus').textContent = 'Decrypting...';
+    let pt;
+    try {
+      const key = await deriveKey(pin, bytes.slice(0, 16));
+      pt = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: bytes.slice(16, 28) }, key, bytes.slice(28)));
+    } catch { return $('vstatus').textContent = 'Wrong PIN.'; }
+    const mlen = new DataView(pt.buffer).getUint32(0);
+    const meta = JSON.parse(dec.decode(pt.slice(4, 4 + mlen)));
+    const blob = new Blob([pt.slice(4 + mlen)], { type: meta.t || 'application/octet-stream' });
+    $('fname').textContent = meta.n;
+    $('fsize').textContent = size(meta.s);
+    $('dl').href = URL.createObjectURL(blob);
+    $('dl').download = meta.n;
+    $('out').classList.remove('hide');
+    $('vstatus').textContent = '';
+  } catch (e) {
+    $('vstatus').textContent = 'Failed: ' + e.message;
+  }
+};
+$('newBtn').onclick = () => { location.hash = ''; };
+
+// ---- routing ----
+function route() {
+  const viewing = !!location.hash.slice(1);
+  $('newView').classList.toggle('hide', viewing);
+  $('viewView').classList.toggle('hide', !viewing);
+  $('out').classList.add('hide');
+}
+addEventListener('hashchange', route);
+route();
+</script>
+</body>
+</html>
